@@ -1,0 +1,309 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__NOS_DIVE_UNLOAD) == "function" then pcall(env.__NOS_DIVE_UNLOAD) end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Stats = game:GetService("Stats")
+local Workspace = game:GetService("Workspace")
+
+local lp = Players.LocalPlayer
+if not lp then return end
+
+local WINDUP = 0.6
+local DIVE_SPEED = 100
+local MAX_RANGE = 160
+local TURN_SPEED = 14
+local STEP_NAME = "__NosAutoDive"
+
+local unloaded = false
+local conns = {}
+local survFolder, killFolder = nil, nil
+local activeChar, activeRoot, activeHum = nil, nil, nil
+local charAncConn, bvAddConn, animConn, hbConn = nil, nil, nil, nil
+local diving, diveStart, lockedTarget, diveBV = false, 0, nil, nil
+local cachedPing, lastPingAt = 0.05, 0
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+local Network
+pcall(function()
+	Network = require(ReplicatedStorage:WaitForChild("Modules", 10):WaitForChild("Network", 10):WaitForChild("Network", 10))
+end)
+
+local function addConn(c)
+	if c then conns[#conns + 1] = c end
+	return c
+end
+
+local function getPing()
+	local now = os.clock()
+	if now - lastPingAt >= 0.3 then
+		lastPingAt = now
+		local ok, ms = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+		if ok and type(ms) == "number" and ms == ms then
+			cachedPing = math.clamp(ms / 1000, 0.02, 0.3)
+		else
+			local ok2, sec = pcall(function() return lp:GetNetworkPing() end)
+			if ok2 and type(sec) == "number" and sec == sec then cachedPing = math.clamp(sec, 0.02, 0.3) end
+		end
+	end
+	return cachedPing
+end
+
+local function isNosferatuKiller(char)
+	if not char or not char.Parent or not killFolder or char.Parent ~= killFolder then return false end
+	return tostring(char:GetAttribute("ActorDisplayName") or char:GetAttribute("CharacterName") or char.Name):lower():find("nosferatu", 1, true) ~= nil
+end
+
+local function isRealSurvivor(m)
+	if not m or not m:IsA("Model") or m == activeChar then return false end
+	if Players:GetPlayerFromCharacter(m) then return true end
+	local u = m:GetAttribute("Username")
+	return type(u) == "string" and Players:FindFirstChild(u) ~= nil
+end
+
+local function getImpactPoint(myPos)
+	local map = Workspace:FindFirstChild("Map")
+	local ep = map and map:FindFirstChild("Ingame") and map.Ingame:FindFirstChild("EndPoint")
+	if ep and ep:IsA("BasePart") then return ep.Position end
+	local cam = Workspace.CurrentCamera
+	local look = cam and cam.CFrame.LookVector or Vector3.new(0, 0, -1)
+	local flat = Vector3.new(look.X, 0, look.Z)
+	local dir = ((flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, -1)) - Vector3.new(0, 1, 0)).Unit * 200
+	rayParams.FilterDescendantsInstances = { Workspace:FindFirstChild("Players"), Workspace:FindFirstChild("Hitboxes"), Workspace:FindFirstChild("Ragdolls") }
+	local hit = Workspace:Raycast(myPos, dir, rayParams)
+	return hit and hit.Position or (myPos + dir * 0.5)
+end
+
+-- Picks one target when dive starts based on camera direction / impact point, then stays locked to that single survivor
+local function selectSingleTarget(myRoot)
+	if not survFolder then return nil, nil end
+	local myPos = myRoot.Position
+	local cam = Workspace.CurrentCamera
+	local camPos = cam and cam.CFrame.Position or myPos
+	local camLook = cam and cam.CFrame.LookVector or myRoot.CFrame.LookVector
+	local impactPos = getImpactPoint(myPos)
+
+	local best, bestRoot, bestScore = nil, nil, math.huge
+	for _, s in ipairs(survFolder:GetChildren()) do
+		if isRealSurvivor(s) then
+			local hum = s:FindFirstChildOfClass("Humanoid")
+			local root = s:FindFirstChild("HumanoidRootPart") or s.PrimaryPart
+			if hum and hum.Health > 0 and root then
+				local fromMe = root.Position - myPos
+				local dist = fromMe.Magnitude
+				if dist <= MAX_RANGE then
+					local toSurv = root.Position - camPos
+					local camDot = toSurv.Magnitude > 0.1 and camLook:Dot(toSurv.Unit) or 0
+					local dImpact = (root.Position - impactPos).Magnitude
+					-- Camera alignment has primary weight so each dive picks the survivor aligned with your camera/aim
+					local camPenalty = (1 - math.clamp(camDot, -1, 1)) * 65
+					local score = camPenalty + dImpact * 0.65 + dist * 0.15
+					if score < bestScore then
+						bestScore, best, bestRoot = score, s, root
+					end
+				end
+			end
+		end
+	end
+	return best, bestRoot
+end
+
+local function getLockedRoot()
+	if not lockedTarget or not lockedTarget.Parent or lockedTarget.Parent ~= survFolder or not isRealSurvivor(lockedTarget) then
+		return nil
+	end
+	local hum = lockedTarget:FindFirstChildOfClass("Humanoid")
+	local root = lockedTarget:FindFirstChild("HumanoidRootPart") or lockedTarget.PrimaryPart
+	if not hum or hum.Health <= 0 or not root then return nil end
+	return root
+end
+
+local function getDiveBV(root)
+	if diveBV and diveBV.Parent == root then return diveBV end
+	for _, c in ipairs(root:GetChildren()) do
+		if c:IsA("BodyVelocity") and not c:GetAttribute("Perm") then
+			diveBV = c
+			return c
+		end
+	end
+	return nil
+end
+
+local function stopDive()
+	if not diving then return end
+	diving = false
+	lockedTarget = nil
+	diveBV = nil
+	pcall(RunService.UnbindFromRenderStep, RunService, STEP_NAME)
+	if hbConn then hbConn:Disconnect(); hbConn = nil end
+end
+
+local function stepDive(elapsed)
+	if unloaded or not diving or not activeChar or not activeRoot or not activeHum or activeHum.Health <= 0 or not isNosferatuKiller(activeChar) then
+		stopDive()
+		return
+	end
+	if elapsed > 3.5 or (elapsed > WINDUP + 0.15 and activeHum.FloorMaterial ~= Enum.Material.Air) then
+		stopDive()
+		return
+	end
+
+	local tRoot = getLockedRoot()
+	if not tRoot then return end
+
+	local myPos = activeRoot.Position
+	local tPos = tRoot.Position
+	local dist = (tPos - myPos).Magnitude
+	local remWindup = math.max(0, WINDUP - elapsed)
+	local lead = math.clamp(remWindup + (dist / DIVE_SPEED) + getPing() * 0.7, 0, 0.55)
+	local tVel = tRoot.AssemblyLinearVelocity
+	local aimPos = tPos + Vector3.new(tVel.X * lead, 0.2, tVel.Z * lead)
+	local aimVec = aimPos - myPos
+	local flat = Vector3.new(aimVec.X, 0, aimVec.Z)
+
+	-- Body orientation locked to the single selected survivor (camera untouched)
+	if flat.Magnitude > 0.05 then
+		activeRoot.CFrame = CFrame.lookAt(myPos, myPos + flat.Unit)
+	end
+
+	-- Hard homing steering into the locked survivor once dive begins
+	if elapsed >= WINDUP then
+		local bv = getDiveBV(activeRoot)
+		if aimVec.Magnitude > 0.1 then
+			local vel = aimVec.Unit * DIVE_SPEED
+			if bv then
+				bv.MaxForce = Vector3.new(1e7, 1e7, 1e7)
+				bv.Velocity = vel
+			end
+			activeRoot.AssemblyLinearVelocity = vel
+		end
+	end
+end
+
+local function startDive()
+	if unloaded or not activeChar or not activeRoot or not activeHum or not isNosferatuKiller(activeChar) then return end
+	stopDive()
+	local target = selectSingleTarget(activeRoot)
+	if not target then return end
+
+	diving = true
+	diveStart = os.clock()
+	lockedTarget = target
+
+	RunService:BindToRenderStep(STEP_NAME, 2, function()
+		stepDive(os.clock() - diveStart)
+	end)
+	hbConn = RunService.Heartbeat:Connect(function()
+		stepDive(os.clock() - diveStart)
+	end)
+end
+
+local endFlightConn = lp.Name .. "NosEndFlight"
+local diveLandConn = lp.Name .. "NosAirDiveLand"
+local hookFn = (typeof(hookfunction) == "function" and hookfunction) or (typeof(replaceclosure) == "function" and replaceclosure)
+
+if Network and hookFn then
+	if type(Network.FireServerConnection) == "function" then
+		pcall(function()
+			local origFire
+			origFire = hookFn(Network.FireServerConnection, function(self, name, kind, ...)
+				if not unloaded and activeChar and isNosferatuKiller(activeChar) then
+					if name == endFlightConn then
+						if (...) == true then task.defer(startDive) else stopDive() end
+					elseif name == diveLandConn then
+						stopDive()
+					end
+				end
+				return origFire(self, name, kind, ...)
+			end)
+		end)
+	end
+	if type(Network.SetConnection) == "function" then
+		pcall(function()
+			local origSet
+			origSet = hookFn(Network.SetConnection, function(self, name, kind, cb)
+				if not unloaded and (name == "NosAirSlash" or name == "NosForceEndDive") and type(cb) == "function" then
+					return origSet(self, name, kind, function(...)
+						if not unloaded and activeChar and isNosferatuKiller(activeChar) then
+							if name == "NosAirSlash" then task.defer(startDive) else stopDive() end
+						end
+						return cb(...)
+					end)
+				end
+				return origSet(self, name, kind, cb)
+			end)
+		end)
+	end
+end
+
+local function bindPlayersFolder(pf)
+	local function sub(s)
+		if s.Name == "Survivors" then survFolder = s
+		elseif s.Name == "Killers" then killFolder = s end
+	end
+	for _, c in ipairs(pf:GetChildren()) do sub(c) end
+	addConn(pf.ChildAdded:Connect(sub))
+end
+if Workspace:FindFirstChild("Players") then bindPlayersFolder(Workspace.Players) end
+addConn(Workspace.ChildAdded:Connect(function(c) if c.Name == "Players" then bindPlayersFolder(c) end end))
+
+local function syncChar(char)
+	if charAncConn then charAncConn:Disconnect(); charAncConn = nil end
+	if bvAddConn then bvAddConn:Disconnect(); bvAddConn = nil end
+	if animConn then animConn:Disconnect(); animConn = nil end
+	stopDive()
+	activeChar, activeRoot, activeHum = nil, nil, nil
+	if unloaded or not char then return end
+
+	local function check()
+		if unloaded or char ~= lp.Character then return end
+		if isNosferatuKiller(char) then
+			activeChar = char
+			activeRoot = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+			activeHum = char:FindFirstChildOfClass("Humanoid")
+			if activeRoot and not bvAddConn then
+				bvAddConn = activeRoot.ChildAdded:Connect(function(c)
+					if not unloaded and c:IsA("BodyVelocity") and not c:GetAttribute("Perm") and activeHum and activeHum.FloorMaterial == Enum.Material.Air then
+						diveBV = c
+						if not diving then startDive() end
+					end
+				end)
+			end
+			if activeHum and not animConn then
+				local animator = activeHum:FindFirstChildOfClass("Animator")
+				if animator then
+					animConn = animator.AnimationPlayed:Connect(function(tr)
+						local id = tr and tr.Animation and tostring(tr.Animation.AnimationId or ""):match("%d+")
+						if id == "98430725395666" or id == "86441759892164" then
+							if not diving then startDive() end
+						end
+					end)
+				end
+			end
+		elseif activeChar == char then
+			stopDive()
+			activeChar, activeRoot, activeHum = nil, nil, nil
+		end
+	end
+
+	task.delay(0.2, check)
+	charAncConn = char.AncestryChanged:Connect(function() if char == lp.Character then check() end end)
+end
+
+addConn(lp.CharacterAdded:Connect(syncChar))
+if lp.Character then syncChar(lp.Character) end
+
+env.__NOS_DIVE_UNLOAD = function()
+	if unloaded then return end
+	unloaded = true
+	stopDive()
+	if charAncConn then charAncConn:Disconnect(); charAncConn = nil end
+	if bvAddConn then bvAddConn:Disconnect(); bvAddConn = nil end
+	if animConn then animConn:Disconnect(); animConn = nil end
+	for i = 1, #conns do pcall(function() conns[i]:Disconnect() end) end
+	table.clear(conns)
+end
